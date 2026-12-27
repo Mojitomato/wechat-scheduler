@@ -1,0 +1,145 @@
+﻿"""Locked-session text delivery without global keyboard or clipboard access."""
+import ctypes as ct
+import logging
+import time
+
+import wechat as w
+
+log = logging.getLogger("app")
+UNCERTAIN = "已尝试发送，请人工核对，禁止自动重发"
+
+
+def locked():
+    # WTSINFOEXW (Windows 10/11). An inaccessible session is never treated as unlocked.
+    api = ct.windll.wtsapi32
+    ptr, size = ct.c_void_p(), ct.c_ulong()
+    if not api.WTSQuerySessionInformationW(0, -1, 25, ct.byref(ptr), ct.byref(size)):
+        raise w.WeChatError("无法查询 Windows 会话")
+    try:
+        if size.value < 20 or ct.c_ulong.from_address(ptr.value).value != 1:
+            raise w.WeChatError("Windows 会话信息不完整")
+        state = ct.c_int.from_address(ptr.value + 12).value
+        flag = ct.c_int.from_address(ptr.value + 16).value
+        if state != 0 or flag not in (0, 1):
+            raise w.WeChatError("Windows 会话不可用")
+        return flag == 0
+    finally:
+        api.WTSFreeMemory(ptr)
+
+
+def require(condition, message):
+    if not condition:
+        raise w.WeChatError(message)
+
+
+class LockedChat:
+    def __init__(self, client, name, stop=None):
+        self.client = client
+        self.name = name
+        self.stop = stop
+        self.main = client._main = w.find_main_window()
+        require(self.main, "未找到微信主窗口")
+        self.root = client._root()
+
+    def guard(self):
+        require(not self.stop or not self.stop.is_set(), "定时已停止")
+        require(locked(), "会话已解锁，取消后台操作")
+        m = w.find_main_window()
+        require(m and m.hwnd == self.main.hwnd and m.pid == self.main.pid, "微信窗口已变化")
+
+    def matches(self):
+        return self.client.current_chat() == self.name and self.client._input_field().Name == self.name
+
+    def enter(self):
+        require(w.user32.PostMessageW(self.main.hwnd, 0x100, 13, 0x001C0001), "无法投递回车")
+        w.user32.PostMessageW(self.main.hwnd, 0x101, 13, 0xC01C0001)
+
+    def select(self, item):
+        self.guard()
+        for pattern, method in (("SelectionItem", "Select"), ("Invoke", "Invoke")):
+            action = item.GetPattern(getattr(w.auto.PatternId, pattern + "Pattern"))
+            if action:
+                self.guard()
+                getattr(action, method)()
+                if w._wait(self.matches, 1.2):
+                    return True
+        return False
+
+    def open(self):
+        self.guard()
+        sessions = self.root.ListControl(searchDepth=30, AutomationId="session_list")
+        items = [c for c in sessions.GetChildren() if c.ClassName == "mmui::ChatSessionCell"
+                 and c.AutomationId == "session_item_" + self.name] if sessions.Exists(0, 0) else []
+        require(len(items) <= 1, "同名会话，已取消")
+        if self.matches() or (items and self.select(items[0])):
+            return
+        box = self.client._search_box()
+        value = box.GetValuePattern()
+        require(value and not value.Value, "搜索框已有内容，取消操作")
+        self.guard()
+        try:
+            box.SetFocus()
+            require(value.SetValue(self.name), "后台搜索失败")
+            item = w._wait(lambda: self.client._search_item(self.name), self.client.search_timeout)
+            require(item and value.Value == self.name, "锁屏未找到精确匹配的会话，请提前打开聊天")
+            require(self.select(item), "锁屏切换聊天失败，请提前打开聊天")
+        finally:
+            if locked() and value.Value == self.name:
+                value.SetValue("")
+
+    def history(self):
+        rows = self.root.ListControl(searchDepth=30, AutomationId="chat_message_list").GetChildren()
+        return {tuple(row.GetRuntimeId()): row.Name for row in rows}
+
+    def send(self, messages, files):
+        require(not files, "锁屏暂不支持文件，请解锁后发送")
+        require(self.client.send_key.lower() == "enter", "锁屏发送需要微信和程序均设置 Enter")
+        require(messages and all(s.strip() for s in messages), "消息和文件都为空")
+        self.open()
+        posted = False
+        try:
+            for text in messages:
+                self.guard()
+                require(self.matches(), "聊天标题或输入框与目标不一致")
+                field = self.client._input_field()
+                value = field.GetValuePattern()
+
+                def contents():
+                    return value.Value, field.GetTextPattern().DocumentRange.GetText(-1)
+
+                require(contents() == ("", ""), "输入框有草稿，取消后台发送")
+                field.SetFocus()
+                if not w._wait(lambda: field.HasKeyboardFocus, .5):
+                    self.guard()
+                    w.user32.PostMessageW(self.main.hwnd, 7, 0, 0)  # WM_SETFOCUS after resume
+                    time.sleep(.35)
+                    field.SetFocus()
+                require(w._wait(lambda: field.HasKeyboardFocus, 2), "无法恢复微信输入焦点")
+                before = self.history()
+                self.guard()
+                require(self.matches() and contents() == ("", ""), "聊天或草稿已变化")
+                try:
+                    require(value.SetValue(text), "后台写入失败")
+                    button = self.root.ButtonControl(searchDepth=32, Name="发送", ClassName="mmui::XOutlineButton")
+                    require(w._wait(lambda: button.IsEnabled, 2), "发送按钮未启用")
+                    require(self.matches() and field.HasKeyboardFocus and contents() == (text, text),
+                            "发送前核验失败，取消后台发送")
+                    self.guard()
+                    posted = True
+                    self.enter()
+
+                    def confirmed():
+                        if not self.matches() or contents() != ("", ""):
+                            return False
+                        return any(key not in before and body == text for key, body in self.history().items())
+
+                    require(w._wait(confirmed, 8), "未确认新增聊天记录")
+                    log.info("锁屏发送已核对新增记录：%s", self.name)
+                finally:
+                    if locked() and self.matches() and contents() == (text, text):
+                        value.SetValue("")
+        except Exception as exc:
+            if posted:
+                raise w.WeChatError(f"{UNCERTAIN}：{exc}") from exc
+            raise
+        return True

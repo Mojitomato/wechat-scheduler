@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Build & distribution artifacts
+build/
+dist/
+
+# Local personal config, runtime state, logs & screenshots
+tasks.yaml
+state.json
+logs/
+*.tmp

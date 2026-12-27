@@ -1,0 +1,8 @@
+# 微信定时消息配置示例（复制为 tasks.yaml 后按需修改，或直接用图形界面管理）
+settings:
+  hotkey: ctrl+alt+w
+  send_key: enter
+  wake_enabled: true
+  return_sleep: true
+  screenshot: true
+tasks: []

@@ -1,0 +1,4 @@
+PyYAML>=6.0
+uiautomation>=2.0.18
+# optional: screenshot after each send
+Pillow>=9.0
