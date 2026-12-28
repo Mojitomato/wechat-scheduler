@@ -86,6 +86,53 @@ class SleepTests(unittest.TestCase):
         self.assertTrue(app.run_task(self.task, self.settings, client))
         client.send.assert_called_once_with("test", ["hello"], [])
 
+    @patch("locked_chat.locked", return_value=True)
+    @patch("locked_chat.time.sleep", return_value=None)
+    def test_locked_search_recovers_focus_and_clicks_popover(self, *_):
+        main = Mock(hwnd=100, pid=200, iconic=True)
+        client = Mock(send_key="enter", search_timeout=2.0)
+        sessions = Mock()
+        sessions.Exists.return_value = False
+        client._root.return_value.ListControl.return_value = sessions
+        box = Mock()
+        focus_state = {"focused": False}
+        type(box).HasKeyboardFocus = property(lambda self: focus_state["focused"])
+        vp = Mock(Value="")
+        def set_val(v):
+            vp.Value = v
+            return True
+        vp.SetValue.side_effect = set_val
+        box.GetValuePattern.return_value = vp
+        client._search_box.return_value = box
+
+        matched = {"ok": False}
+        item = Mock(AutomationId="search_item_朝曦", ClassName="mmui::SearchContentCellView", Name="朝曦")
+
+        with patch("wechat.find_main_window", return_value=main), \
+             patch("locked_chat.w.user32.PostMessageW", return_value=1) as post_msg:
+            def activate_focus(*args):
+                if args[1] == lc.WM_SETFOCUS:
+                    focus_state["focused"] = True
+                return 1
+            post_msg.side_effect = activate_focus
+
+            chat = lc.LockedChat(client, "朝曦")
+            chat.matches = Mock(side_effect=lambda: matched["ok"])
+            chat._search_result = Mock(return_value=(item, 999))
+            def fake_click(hwnd, it):
+                self.assertEqual(hwnd, 999)
+                self.assertIs(it, item)
+                matched["ok"] = True
+                vp.Value = ""
+                return True
+            chat._post_click = Mock(side_effect=fake_click)
+
+            chat.open()
+
+        chat._post_click.assert_called_once_with(999, item)
+        self.assertTrue(any(c.args[1] == lc.WM_ACTIVATE for c in post_msg.call_args_list))
+        self.assertTrue(any(c.args[1] == lc.WM_SETFOCUS for c in post_msg.call_args_list))
+
 
 import return_sleep as rs
 

@@ -470,7 +470,7 @@ class WeChat:
 
     def _search_item(self, name: str) -> Optional[auto.Control]:
         """在搜索结果中找名称完全一致的联系人/群聊。"""
-        aid = f"search_item_{name}"
+        aids = {f"search_item_{name}", f"search_item_function_{name}"}
         roots = [self._root()]
         for w in find_wechat_windows():  # 搜索结果是一个独立的弹出窗口
             if w.visible and self._main and w.hwnd != self._main.hwnd and w.width > 100:
@@ -482,7 +482,7 @@ class WeChat:
             if not lst.Exists(0, 0):
                 continue
             for item in lst.GetChildren():
-                if item.AutomationId == aid or (
+                if item.AutomationId in aids or (
                     item.ClassName == "mmui::SearchContentCellView" and item.Name == name
                 ):
                     return item

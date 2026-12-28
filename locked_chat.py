@@ -1,5 +1,6 @@
 ﻿"""Locked-session text delivery without global keyboard or clipboard access."""
 import ctypes as ct
+import ctypes.wintypes as wt
 import logging
 import time
 
@@ -7,6 +8,22 @@ import wechat as w
 
 log = logging.getLogger("app")
 UNCERTAIN = "已尝试发送，请人工核对，禁止自动重发"
+
+WM_ACTIVATE = 0x0006
+WM_SETFOCUS = 0x0007
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+MK_LBUTTON = 0x0001
+
+w.user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+w.user32.PostMessageW.restype = wt.BOOL
+w.user32.ScreenToClient.argtypes = [wt.HWND, ct.POINTER(wt.POINT)]
+w.user32.ScreenToClient.restype = wt.BOOL
+w.user32.GetClientRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
+w.user32.GetClientRect.restype = wt.BOOL
 
 
 def locked():
@@ -51,11 +68,68 @@ class LockedChat:
         return self.client.current_chat() == self.name and self.client._input_field().Name == self.name
 
     def enter(self):
-        require(w.user32.PostMessageW(self.main.hwnd, 0x100, 13, 0x001C0001), "无法投递回车")
-        w.user32.PostMessageW(self.main.hwnd, 0x101, 13, 0xC01C0001)
+        require(w.user32.PostMessageW(self.main.hwnd, WM_KEYDOWN, 13, 0x001C0001), "无法投递回车")
+        w.user32.PostMessageW(self.main.hwnd, WM_KEYUP, 13, 0xC01C0001)
 
-    def select(self, item):
+    def _focus(self, control, timeout=2):
+        control.SetFocus()
+        if not w._wait(lambda: control.HasKeyboardFocus, 0.5):
+            self.guard()
+            w.user32.PostMessageW(self.main.hwnd, WM_ACTIVATE, 1, 0)
+            w.user32.PostMessageW(self.main.hwnd, WM_SETFOCUS, 0, 0)
+            time.sleep(0.35)
+            control.SetFocus()
+        return bool(w._wait(lambda: control.HasKeyboardFocus, timeout))
+
+    def _post_click(self, hwnd, item):
+        if not hwnd:
+            return False
+        rect = getattr(item, "BoundingRectangle", None)
+        if not rect or rect.right <= rect.left or rect.bottom <= rect.top:
+            return False
+        pt = wt.POINT((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+        client = wt.RECT()
+        if not w.user32.ScreenToClient(hwnd, ct.byref(pt)):
+            return False
+        if not w.user32.GetClientRect(hwnd, ct.byref(client)):
+            return False
+        if not (0 <= pt.x < client.right and 0 <= pt.y < client.bottom):
+            return False
+        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
         self.guard()
+        w.user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam)
+        if not w.user32.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam):
+            return False
+        time.sleep(0.05)
+        w.user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
+        return True
+
+    def _search_result(self):
+        aids = {f"search_item_{self.name}", f"search_item_function_{self.name}"}
+        for win in w.find_wechat_windows():
+            if not (win.visible and not win.iconic and win.hwnd != self.main.hwnd and win.width > 100):
+                continue
+            ctrl = w.auto.ControlFromHandle(win.hwnd)
+            if not ctrl:
+                continue
+            lst = ctrl.ListControl(searchDepth=6, AutomationId="search_list")
+            if not lst.Exists(0, 0):
+                continue
+            for item in lst.GetChildren():
+                if item.AutomationId in aids or (
+                    item.ClassName == "mmui::SearchContentCellView" and item.Name == self.name
+                ):
+                    return item, win.hwnd
+        item = self.client._search_item(self.name)
+        if item:
+            return item, None if self.main.iconic else self.main.hwnd
+        return None
+
+    def select(self, item, click_hwnd=None):
+        self.guard()
+        if click_hwnd and click_hwnd != self.main.hwnd and self._post_click(click_hwnd, item):
+            if w._wait(self.matches, 2.0):
+                return True
         for pattern, method in (("SelectionItem", "Select"), ("Invoke", "Invoke")):
             action = item.GetPattern(getattr(w.auto.PatternId, pattern + "Pattern"))
             if action:
@@ -63,6 +137,8 @@ class LockedChat:
                 getattr(action, method)()
                 if w._wait(self.matches, 1.2):
                     return True
+        if click_hwnd and click_hwnd == self.main.hwnd and self._post_click(click_hwnd, item):
+            return bool(w._wait(self.matches, 2.0))
         return False
 
     def open(self):
@@ -71,21 +147,25 @@ class LockedChat:
         items = [c for c in sessions.GetChildren() if c.ClassName == "mmui::ChatSessionCell"
                  and c.AutomationId == "session_item_" + self.name] if sessions.Exists(0, 0) else []
         require(len(items) <= 1, "同名会话，已取消")
-        if self.matches() or (items and self.select(items[0])):
+        if self.matches() or (items and self.select(items[0], None if self.main.iconic else self.main.hwnd)):
             return
         box = self.client._search_box()
         value = box.GetValuePattern()
         require(value and not value.Value, "搜索框已有内容，取消操作")
         self.guard()
         try:
-            box.SetFocus()
+            require(self._focus(box, 2), "无法聚焦微信搜索框")
             require(value.SetValue(self.name), "后台搜索失败")
-            item = w._wait(lambda: self.client._search_item(self.name), self.client.search_timeout)
-            require(item and value.Value == self.name, "锁屏未找到精确匹配的会话，请提前打开聊天")
-            require(self.select(item), "锁屏切换聊天失败，请提前打开聊天")
+            found = w._wait(self._search_result, self.client.search_timeout)
+            require(found and value.Value == self.name, "锁屏未找到精确匹配的会话，请提前打开聊天")
+            item, click_hwnd = found
+            require(self.select(item, click_hwnd), "锁屏切换聊天失败，请提前打开聊天")
         finally:
-            if locked() and value.Value == self.name:
-                value.SetValue("")
+            try:
+                if locked() and value.Value == self.name:
+                    value.SetValue("")
+            except Exception:
+                pass
 
     def history(self):
         rows = self.root.ListControl(searchDepth=30, AutomationId="chat_message_list").GetChildren()
@@ -108,13 +188,7 @@ class LockedChat:
                     return value.Value, field.GetTextPattern().DocumentRange.GetText(-1)
 
                 require(contents() == ("", ""), "输入框有草稿，取消后台发送")
-                field.SetFocus()
-                if not w._wait(lambda: field.HasKeyboardFocus, .5):
-                    self.guard()
-                    w.user32.PostMessageW(self.main.hwnd, 7, 0, 0)  # WM_SETFOCUS after resume
-                    time.sleep(.35)
-                    field.SetFocus()
-                require(w._wait(lambda: field.HasKeyboardFocus, 2), "无法恢复微信输入焦点")
+                require(self._focus(field, 2), "无法恢复微信输入焦点")
                 before = self.history()
                 self.guard()
                 require(self.matches() and contents() == ("", ""), "聊天或草稿已变化")
