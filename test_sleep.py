@@ -315,3 +315,156 @@ class ReturnTests(unittest.TestCase):
         self.plan.observe(self.alarm)
         self.assertIsNone(self.plan.woke)
         self.assertIsNone(self.plan.candidate)
+
+
+class PrecisionSendTests(unittest.TestCase):
+    def _make_locked_chat(self, text="hello"):
+        client = Mock(send_key="enter")
+        main = Mock(hwnd=100, pid=200, iconic=False)
+        client.current_chat.return_value = "朝曦"
+        field = client._input_field.return_value
+        field.Name = "朝曦"
+        field.HasKeyboardFocus = True
+        state = {"val": "", "sent": False}
+        vp = Mock()
+        type(vp).Value = property(lambda s: state["val"])
+        def set_val(v):
+            state["val"] = v
+            return True
+        vp.SetValue.side_effect = set_val
+        field.GetValuePattern.return_value = vp
+        doc = field.GetTextPattern.return_value.DocumentRange
+        doc.GetText.side_effect = lambda n: state["val"]
+        btn = client._root.return_value.ButtonControl.return_value
+        btn.IsEnabled = True
+        return client, main, vp, state
+
+    @patch("locked_chat.locked", return_value=True)
+    def test_locked_prestage_waits_for_send_at_and_logs_ms(self, _):
+        client, main, vp, state = self._make_locked_chat("预约场地")
+        send_at = datetime.now() + timedelta(milliseconds=120)
+        enter_times = []
+
+        with patch("wechat.find_main_window", return_value=main), \
+             patch("locked_chat.w.user32.PostMessageW", return_value=1) as post_msg:
+            def on_post(hwnd, msg, wparam, lparam):
+                if msg == lc.WM_KEYDOWN:
+                    enter_times.append(datetime.now())
+                    state["val"] = ""
+                    state["sent"] = True
+                return 1
+            post_msg.side_effect = on_post
+
+            chat = lc.LockedChat(client, "朝曦")
+            chat.open = Mock()
+            chat._focus = Mock(return_value=True)
+            chat.history = Mock(side_effect=lambda: {(1,): "预约场地"} if state["sent"] else {})
+
+            with self.assertLogs("app", level="INFO") as cm:
+                self.assertTrue(chat.send(["预约场地"], [], send_at=send_at))
+
+        self.assertEqual(len(enter_times), 1)
+        self.assertGreaterEqual(enter_times[0], send_at)
+        self.assertIsNotNone(chat.last_sent_at)
+        ts = lc.w.fmt_ms(chat.last_sent_at)
+        self.assertTrue(any("锁屏已投递发送键" in line and ts in line for line in cm.output))
+        self.assertTrue(any("锁屏发送已核对新增记录" in line and ts in line for line in cm.output))
+
+    @patch("locked_chat.locked", return_value=True)
+    def test_locked_prestage_cancel_clears_input_and_skips_enter(self, _):
+        client, main, vp, state = self._make_locked_chat("预约场地")
+        send_at = datetime.now() + timedelta(seconds=5)
+        checks = {"n": 0}
+        def cancel():
+            checks["n"] += 1
+            return checks["n"] >= 3
+
+        with patch("wechat.find_main_window", return_value=main), \
+             patch("locked_chat.w.user32.PostMessageW", return_value=1) as post_msg:
+            chat = lc.LockedChat(client, "朝曦")
+            chat.open = Mock()
+            chat._focus = Mock(return_value=True)
+            chat.history = Mock(return_value={})
+            with self.assertRaises(lc.w.PreSendCancelled):
+                chat.send(["预约场地"], [], send_at=send_at, cancel=cancel)
+
+        post_msg.assert_not_called()
+        self.assertEqual(state["val"], "")
+
+    @patch("wechat.foreground_is_wechat", return_value=True)
+    @patch("wechat.is_screen_locked", return_value=False)
+    @patch("wechat.Clipboard.set_text")
+    @patch("wechat.press")
+    @patch("wechat.auto.GetFocusedControl")
+    def test_unlocked_prestage_waits_for_send_at_and_logs_ms(self, focused, press, *_):
+        focused.return_value.AutomationId = "chat_input_field"
+        client = lc.w.WeChat(action_wait=0)
+        client.activate = Mock()
+        client.open_chat = Mock()
+        client._prepare_input = Mock()
+        client.last_message = Mock(return_value="预约场地")
+        client.screenshot = Mock(return_value=None)
+        label = Mock(Name="朝曦")
+        client._chat_label = Mock(return_value=label)
+
+        send_at = datetime.now() + timedelta(milliseconds=120)
+        press_times = []
+        with patch("wechat.press_combo", side_effect=lambda k: press_times.append(datetime.now())):
+            with self.assertLogs("wechat", level="INFO") as cm:
+                self.assertTrue(client.send("朝曦", ["预约场地"], send_at=send_at))
+
+        self.assertEqual(len(press_times), 1)
+        self.assertGreaterEqual(press_times[0], send_at)
+        self.assertIsNotNone(client.last_sent_at)
+        ts = lc.w.fmt_ms(client.last_sent_at)
+        self.assertTrue(any("已按下发送键" in line and ts in line for line in cm.output))
+
+    @patch("locked_chat.locked", return_value=False)
+    @patch("wechat.ClipboardKeeper")
+    @patch("wechat.ForegroundKeeper")
+    def test_run_task_renders_placeholders_at_send_at(self, *_):
+        settings = dict(app.DEFAULT_SETTINGS, notify=False, idle_wait=0)
+        task = app.Task.parse(
+            dict(name="midnight", targets=["朝曦"], messages=["预约 {date} {time}"],
+                 schedule=dict(type="daily", time="00:00")),
+            0,
+        )
+        target_time = datetime.now() + timedelta(hours=1)
+        target_time = target_time.replace(microsecond=0)
+        client = Mock()
+        client.last_sent_at = target_time
+        self.assertTrue(app.run_task(task, settings, client, send_at=target_time))
+        expected_msg = f"预约 {target_time:%Y-%m-%d} {target_time:%H:%M}"
+        called_args, called_kwargs = client.send.call_args
+        self.assertEqual(called_args, ("朝曦", [expected_msg], []))
+        self.assertEqual(called_kwargs["send_at"], target_time)
+
+    def test_tick_starts_early_and_preserves_slot_on_presend_cancel(self):
+        service = app.SchedulerService()
+        service.settings = dict(app.DEFAULT_SETTINGS, prepare_seconds=20, notify=False)
+        service._mtime = service.config_path.stat().st_mtime if service.config_path.exists() else 0.0
+        service._config_changed = Mock(return_value=False)
+        service._mark_done = Mock()
+        service._on_failures = Mock()
+        task = app.Task.parse(
+            dict(name="booking", targets=["朝曦"], messages=["hello"],
+                 schedule=dict(type="daily", time="00:00")),
+            0,
+        )
+        fire_at = datetime.now() + timedelta(seconds=10)
+        task.slot = task.fire = fire_at
+        service.tasks = [task]
+
+        with patch("app.run_task", side_effect=lc.w.PreSendCancelled("cancelled")) as run_mock:
+            service._tick()
+
+        run_mock.assert_called_once()
+        self.assertEqual(run_mock.call_args.kwargs["send_at"], fire_at)
+        service._mark_done.assert_not_called()
+        service._on_failures.assert_not_called()
+
+        # Dry run should not start early.
+        service.dry_run = True
+        with patch("app.run_task") as dry_mock:
+            service._tick()
+        dry_mock.assert_not_called()

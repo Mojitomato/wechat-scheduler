@@ -22,9 +22,9 @@ import random
 import re
 import struct
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import uiautomation as auto
 
@@ -110,6 +110,33 @@ VK = {
 
 class WeChatError(RuntimeError):
     pass
+
+
+class PreSendCancelled(WeChatError):
+    """准点发送前的等待阶段被取消（尚未投递发送键）。"""
+    pass
+
+
+def fmt_ms(dt: datetime) -> str:
+    return dt.isoformat(sep=" ", timespec="milliseconds")
+
+
+def wait_until(target: datetime, guard: Optional[Callable[[], None]] = None) -> None:
+    """精准等待至 target，期间定期调用 guard；最后 ~30ms 短轮询以避开 Windows 15.6ms 定时器粒度。"""
+    while True:
+        if guard is not None:
+            guard()
+        rem = (target - datetime.now()).total_seconds()
+        if rem <= 0:
+            return
+        if rem > 0.25:
+            time.sleep(min(0.2, rem - 0.2))
+        elif rem > 0.035:
+            time.sleep(rem - 0.03)
+        else:
+            while datetime.now() < target:
+                time.sleep(0)
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +424,7 @@ class WeChat:
         self.screenshot_dir = screenshot_dir
         self._main: Optional[_Win] = None
         self._pil_warned = False
+        self.last_sent_at: Optional[datetime] = None
 
     # -------- 窗口 --------
     def activate(self, attempts: int = 3) -> None:
@@ -444,14 +472,30 @@ class WeChat:
             raise WeChatError("前台窗口不是微信（可能被其他窗口抢占焦点），已取消")
 
     # -------- 读取界面 --------
-    def current_chat(self) -> Optional[str]:
-        """当前打开的聊天名称（标题栏），没有打开聊天时返回 None。"""
+    def _chat_label(self) -> Optional[auto.Control]:
+        """当前打开的聊天标题控件，没有打开聊天时返回 None。"""
         label = self._root().TextControl(
             searchDepth=30, Compare=lambda c, d: c.AutomationId.endswith("current_chat_name_label")
         )
         if not label.Exists(1.0, 0.1):
             return None
-        return label.Name
+        return label
+
+    def current_chat(self) -> Optional[str]:
+        """当前打开的聊天名称（标题栏），没有打开聊天时返回 None。"""
+        label = self._chat_label()
+        return label.Name if label is not None else None
+
+    def _title_matches(self, name: str, title_ctrl: Optional[auto.Control] = None) -> Tuple[bool, Optional[str]]:
+        if title_ctrl is not None:
+            try:
+                title = title_ctrl.Name
+                if title == name:
+                    return True, title
+            except Exception:
+                pass
+        title = self.current_chat()
+        return title == name, title
 
     def _input_field(self) -> auto.Control:
         field = self._root().EditControl(searchDepth=30, AutomationId="chat_input_field")
@@ -536,39 +580,117 @@ class WeChat:
             raise WeChatError("无法将焦点切到消息输入框，已取消")
         return field
 
-    def _final_check_and_send(self, name: str) -> None:
-        """按发送键前的最后校验。"""
-        self._guard()
-        title = self.current_chat()
-        if title != name:
+    def _wait_for_send_at(
+        self,
+        name: str,
+        send_at: Optional[datetime],
+        guard: Optional[Callable[[], None]] = None,
+        title_ctrl: Optional[auto.Control] = None,
+    ) -> bool:
+        if send_at is None:
+            return False
+
+        def step_guard() -> None:
+            if guard is not None:
+                guard()
+            self._guard()
+
+        step_guard()
+        if datetime.now() >= send_at:
+            return False
+        log.info("前台发送已就绪，等待准点发送：%s（目标时间 %s）", name, send_at.strftime("%Y-%m-%d %H:%M:%S"))
+        wait_until(send_at - timedelta(seconds=0.5), guard=step_guard)
+        step_guard()
+        ok, title = self._title_matches(name, title_ctrl)
+        if not ok:
             press("ctrl", "a")
             press("delete")
             raise WeChatError(f"发送前校验失败：当前聊天是「{title}」，已清空输入框并取消")
         if auto.GetFocusedControl().AutomationId != "chat_input_field":
             raise WeChatError("发送前校验失败：焦点不在消息输入框，已取消")
-        press_combo(self.send_key)
-        _sleep(self.action_wait)
+        wait_until(send_at, guard=step_guard)
+        return True
 
-    def _send_text(self, name: str, text: str) -> bool:
+    def _clear_staged_input(self, name: str, title_ctrl: Optional[auto.Control] = None) -> None:
+        try:
+            if not foreground_is_wechat():
+                return
+            ok, _ = self._title_matches(name, title_ctrl)
+            if ok and auto.GetFocusedControl().AutomationId == "chat_input_field":
+                press("ctrl", "a")
+                press("delete")
+        except Exception:
+            pass
+
+    def _final_check_and_send(
+        self,
+        name: str,
+        send_at: Optional[datetime] = None,
+        guard: Optional[Callable[[], None]] = None,
+        title_ctrl: Optional[auto.Control] = None,
+    ) -> datetime:
+        """按发送键前的最后校验，并在 send_at 到达时准点投递发送键。"""
+        prechecked = self._wait_for_send_at(name, send_at, guard=guard, title_ctrl=title_ctrl)
+        if guard is not None:
+            guard()
+        self._guard()
+        if not prechecked:
+            ok, title = self._title_matches(name, title_ctrl)
+            if not ok:
+                press("ctrl", "a")
+                press("delete")
+                raise WeChatError(f"发送前校验失败：当前聊天是「{title}」，已清空输入框并取消")
+            if auto.GetFocusedControl().AutomationId != "chat_input_field":
+                raise WeChatError("发送前校验失败：焦点不在消息输入框，已取消")
+        sent_at = datetime.now()
+        press_combo(self.send_key)
+        self.last_sent_at = sent_at
+        log.info("已按下发送键：%s（时间 %s）", name, fmt_ms(sent_at))
+        _sleep(self.action_wait)
+        return sent_at
+
+    def _send_text(
+        self,
+        name: str,
+        text: str,
+        send_at: Optional[datetime] = None,
+        guard: Optional[Callable[[], None]] = None,
+        title_ctrl: Optional[auto.Control] = None,
+    ) -> bool:
         self._prepare_input(name)
         press("ctrl", "a")  # 覆盖输入框中可能残留的草稿，避免草稿被一起发出
         Clipboard.set_text(text)
         time.sleep(0.1)
         press("ctrl", "v")
         _sleep(self.action_wait)
-        self._final_check_and_send(name)
+        try:
+            self._final_check_and_send(name, send_at=send_at, guard=guard, title_ctrl=title_ctrl)
+        except PreSendCancelled:
+            self._clear_staged_input(name, title_ctrl)
+            raise
         ok = _wait(lambda: _norm(self.last_message()) == _norm(text), 3.0)
         if not ok:
             log.warning("未能在消息列表中确认「%s」已发出，请查看截图核对", text[:30])
         return bool(ok)
 
-    def _send_files(self, name: str, paths: Sequence[str]) -> None:
+    def _send_files(
+        self,
+        name: str,
+        paths: Sequence[str],
+        send_at: Optional[datetime] = None,
+        guard: Optional[Callable[[], None]] = None,
+        title_ctrl: Optional[auto.Control] = None,
+    ) -> None:
         self._prepare_input(name)
         Clipboard.set_files(paths)
         time.sleep(0.1)
         press("ctrl", "v")
         time.sleep(0.8 + 0.2 * len(paths))
-        self._final_check_and_send(name)
+        try:
+            self._final_check_and_send(name, send_at=send_at, guard=guard, title_ctrl=title_ctrl)
+        except PreSendCancelled:
+            self._clear_staged_input(name, title_ctrl)
+            raise
 
     def screenshot(self, tag: str) -> Optional[str]:
         if not self.screenshot_dir or self._main is None:
@@ -602,18 +724,39 @@ class WeChat:
         self.open_chat(name)
         return self.current_chat() or ""
 
-    def send(self, name: str, messages: Iterable[str] = (), files: Sequence[str] = ()) -> bool:
+    def send(
+        self,
+        name: str,
+        messages: Iterable[str] = (),
+        files: Sequence[str] = (),
+        send_at: Optional[datetime] = None,
+        guard: Optional[Callable[[], None]] = None,
+    ) -> bool:
         """给 name（联系人备注/群名，需完全一致）发送文本和文件。返回是否全部确认送达。"""
         messages = [m for m in messages if m and m.strip()]
         if not messages and not files:
             raise WeChatError("消息和文件都为空")
+        self.last_sent_at = None
         self._precheck()
         self.open_chat(name)
+        title_ctrl = self._chat_label()
         confirmed = True
-        for msg in messages:
-            confirmed &= self._send_text(name, msg)
+        for idx, msg in enumerate(messages):
+            confirmed &= self._send_text(
+                name,
+                msg,
+                send_at=send_at if idx == 0 else None,
+                guard=guard,
+                title_ctrl=title_ctrl,
+            )
         if files:
-            self._send_files(name, files)
+            self._send_files(
+                name,
+                files,
+                send_at=send_at if not messages else None,
+                guard=guard,
+                title_ctrl=title_ctrl,
+            )
         shot = self.screenshot(name)
         if shot:
             log.info("已保存发送截图：%s", shot)

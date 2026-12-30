@@ -1,6 +1,7 @@
 ﻿"""Locked-session text delivery without global keyboard or clipboard access."""
 import ctypes as ct
 import ctypes.wintypes as wt
+from datetime import datetime, timedelta
 import logging
 import time
 
@@ -54,6 +55,7 @@ class LockedChat:
         self.client = client
         self.name = name
         self.stop = stop
+        self.last_sent_at = None
         self.main = client._main = w.find_main_window()
         require(self.main, "未找到微信主窗口")
         self.root = client._root()
@@ -68,8 +70,11 @@ class LockedChat:
         return self.client.current_chat() == self.name and self.client._input_field().Name == self.name
 
     def enter(self):
+        sent_at = datetime.now()
         require(w.user32.PostMessageW(self.main.hwnd, WM_KEYDOWN, 13, 0x001C0001), "无法投递回车")
         w.user32.PostMessageW(self.main.hwnd, WM_KEYUP, 13, 0xC01C0001)
+        self.last_sent_at = sent_at
+        return sent_at
 
     def _focus(self, control, timeout=2):
         control.SetFocus()
@@ -171,46 +176,85 @@ class LockedChat:
         rows = self.root.ListControl(searchDepth=30, AutomationId="chat_message_list").GetChildren()
         return {tuple(row.GetRuntimeId()): row.Name for row in rows}
 
-    def send(self, messages, files):
+    def send(self, messages, files, send_at=None, cancel=None):
         require(not files, "锁屏暂不支持文件，请解锁后发送")
         require(self.client.send_key.lower() == "enter", "锁屏发送需要微信和程序均设置 Enter")
         require(messages and all(s.strip() for s in messages), "消息和文件都为空")
+        self.last_sent_at = None
         self.open()
+        title_ctrl = self.client._chat_label() if isinstance(self.client, w.WeChat) else None
+
+        def title_matches():
+            if title_ctrl is not None:
+                try:
+                    return title_ctrl.Name == self.name
+                except Exception:
+                    pass
+            return self.client.current_chat() == self.name
+
+        def check_cancel():
+            if (self.stop and self.stop.is_set()) or (cancel and cancel()):
+                raise w.PreSendCancelled("准点发送前已取消")
+
         posted = False
         try:
-            for text in messages:
+            for idx, text in enumerate(messages):
+                if idx == 0 and send_at is not None:
+                    check_cancel()
                 self.guard()
-                require(self.matches(), "聊天标题或输入框与目标不一致")
                 field = self.client._input_field()
+                require(title_matches() and field.Name == self.name, "聊天标题或输入框与目标不一致")
                 value = field.GetValuePattern()
 
                 def contents():
                     return value.Value, field.GetTextPattern().DocumentRange.GetText(-1)
 
+                def fast_matches():
+                    return title_matches() and field.Name == self.name
+
                 require(contents() == ("", ""), "输入框有草稿，取消后台发送")
                 require(self._focus(field, 2), "无法恢复微信输入焦点")
                 before = self.history()
                 self.guard()
-                require(self.matches() and contents() == ("", ""), "聊天或草稿已变化")
+                require(fast_matches() and contents() == ("", ""), "聊天或草稿已变化")
                 try:
                     require(value.SetValue(text), "后台写入失败")
                     button = self.root.ButtonControl(searchDepth=32, Name="发送", ClassName="mmui::XOutlineButton")
                     require(w._wait(lambda: button.IsEnabled, 2), "发送按钮未启用")
-                    require(self.matches() and field.HasKeyboardFocus and contents() == (text, text),
+                    require(fast_matches() and field.HasKeyboardFocus and contents() == (text, text),
                             "发送前核验失败，取消后台发送")
+                    if idx == 0 and send_at is not None:
+                        def wait_guard():
+                            check_cancel()
+                            self.guard()
+
+                        wait_guard()
+                        if datetime.now() < send_at:
+                            log.info("锁屏发送已就绪，等待准点发送：%s（目标时间 %s）",
+                                     self.name, send_at.strftime("%Y-%m-%d %H:%M:%S"))
+                            w.wait_until(send_at - timedelta(seconds=0.5), guard=wait_guard)
+                            wait_guard()
+                            require(
+                                fast_matches() and field.HasKeyboardFocus and contents() == (text, text)
+                                and button.IsEnabled,
+                                "准点发送前核验失败，取消后台发送",
+                            )
+                            w.wait_until(send_at, guard=wait_guard)
+                        check_cancel()
                     self.guard()
                     posted = True
-                    self.enter()
+                    sent_at = self.enter()
+                    log.info("锁屏已投递发送键：%s（时间 %s）", self.name, w.fmt_ms(sent_at))
 
                     def confirmed():
-                        if not self.matches() or contents() != ("", ""):
+                        if not fast_matches() or contents() != ("", ""):
                             return False
                         return any(key not in before and body == text for key, body in self.history().items())
 
                     require(w._wait(confirmed, 8), "未确认新增聊天记录")
-                    log.info("锁屏发送已核对新增记录：%s", self.name)
+                    log.info("锁屏发送已核对新增记录：%s（发送时间 %s）", self.name, w.fmt_ms(sent_at))
                 finally:
-                    if locked() and self.matches() and contents() == (text, text):
+                    if locked() and fast_matches() and contents() == (text, text):
                         value.SetValue("")
         except Exception as exc:
             if posted:

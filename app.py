@@ -49,6 +49,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "action_wait": [0.25, 0.45], # 每步操作间隔（秒）
     "target_interval": [2, 5],   # 发送给不同联系人之间的间隔（秒）
     "grace_seconds": 120,        # 计划时间已过去多少秒以内仍补发（含启动定时/保存任务时），超过则跳过
+    "prepare_seconds": 20,       # 提前 N 秒完成切窗和填字，卡准计划时间发送；0 关闭
     "auto_stop": True,           # 没有待发送的任务时自动停止定时
     "retries": 1,                # 单个联系人发送失败后立即重试的次数
     "retry_minutes": 30,         # 定时发送失败后（如微信未登录），在多少分钟内继续延后重试；0 关闭
@@ -195,17 +196,25 @@ def run_task(
     wait_idle: bool = True,
     stop: Optional[threading.Event] = None,
     failures: Optional[List[Tuple[str, str]]] = None,
+    send_at: Optional[datetime] = None,
+    cancel: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """
     执行一个任务。check_only=True 时只打开聊天并校验，不输入任何内容。返回是否全部成功。
     failures 不为 None 时，会把失败的 (联系人, 原因) 追加进去。
+    send_at 不为 None 时，会在该时间之前先完成切窗/填字准备，再卡准 send_at 投递发送键。
     """
     failures = failures if failures is not None else []
     client = client or make_client(settings)
     now = datetime.now()
-    messages = [render(m, now) for m in task.messages]
+    render_at = send_at if (send_at and send_at > now) else now
+    messages = [render(m, render_at) for m in task.messages]
     mode = "（仅校验）" if check_only else "（演练）" if dry_run else ""
-    log.info("执行任务「%s」%s → %s", task.name, mode, "、".join(task.targets))
+    if send_at and send_at > now and not check_only and not dry_run:
+        log.info("提前准备任务「%s」→ %s（目标发送时间 %s）", task.name, "、".join(task.targets),
+                 send_at.strftime("%Y-%m-%d %H:%M:%S"))
+    else:
+        log.info("执行任务「%s」%s → %s", task.name, mode, "、".join(task.targets))
     if dry_run:
         for t in task.targets:
             log.info("  [演练] 发给 %s：%s %s", t, messages, task.files or "")
@@ -214,6 +223,10 @@ def run_task(
     if wait_idle and not check_only and not locked_chat.locked():
         wait_user_idle(settings, stop)
 
+    def check_cancel() -> None:
+        if (stop is not None and stop.is_set()) or (cancel is not None and cancel()):
+            raise wechat.PreSendCancelled("准点发送前已取消")
+
     ok_all = True
     with WECHAT_LOCK:
         background = locked_chat.locked()
@@ -221,14 +234,19 @@ def run_task(
                 wechat.ClipboardKeeper() if not background else _Null():
             for i, target in enumerate(task.targets):
                 if stop is not None and stop.is_set():
+                    if i == 0 and send_at is not None and datetime.now() < send_at:
+                        raise wechat.PreSendCancelled("定时已停止")
                     log.info("已停止，剩余联系人未发送")
                     failures.extend((x, "定时已停止") for x in task.targets[i:])
                     return False
                 if i:
                     wechat._sleep(settings["target_interval"])
+                target_send_at = send_at if (i == 0 and send_at is not None) else None
                 success, reason = False, ""
                 for attempt in range(int(settings["retries"]) + 1):
                     try:
+                        if target_send_at is not None:
+                            check_cancel()
                         if stop is not None and stop.is_set():
                             raise wechat.WeChatError("定时已停止")
                         if background != locked_chat.locked():
@@ -238,16 +256,28 @@ def run_task(
                             if check_only:
                                 chat.open()
                                 log.info("锁屏校验通过：%s", target)
+                            elif target_send_at is not None:
+                                chat.send(messages, task.files, send_at=target_send_at, cancel=cancel)
                             else:
                                 chat.send(messages, task.files)
                         elif check_only:
                             title = client.check(target)
                             log.info("  [校验通过] 已打开「%s」的聊天，未发送任何内容", title)
                         else:
-                            confirmed = client.send(target, messages, task.files)
-                            log.info("  [成功] 已发送给 %s%s", target, "" if confirmed else "（未能确认，请看截图）")
+                            if target_send_at is not None:
+                                confirmed = client.send(
+                                    target, messages, task.files, send_at=target_send_at, guard=check_cancel
+                                )
+                            else:
+                                confirmed = client.send(target, messages, task.files)
+                            sent_at = getattr(client, "last_sent_at", None)
+                            ts = f"（发送时间 {wechat.fmt_ms(sent_at)}）" if isinstance(sent_at, datetime) else ""
+                            log.info("  [成功] 已发送给 %s%s%s", target, ts, "" if confirmed else "（未能确认，请看截图）")
                         success = True
                         break
+                    except wechat.PreSendCancelled:
+                        log.info("  [已取消] %s：准点发送前服务停止或配置变更，未发送", target)
+                        raise
                     except Exception as e:
                         reason = str(e) or type(e).__name__
                         log.error("  [失败] %s（第 %d 次）：%s", target, attempt + 1, e)
@@ -512,6 +542,12 @@ class SchedulerService:
                     log.warning("  仍有 %d 个联系人失败，下次重试 %s", len(failures), nxt.strftime("%H:%M:%S"))
             self.on_update()
 
+    def _config_changed(self) -> bool:
+        try:
+            return self.config_path.stat().st_mtime != self._mtime
+        except OSError:
+            return False
+
     def _tick(self) -> None:
         try:
             if self.config_path.stat().st_mtime != self._mtime:
@@ -521,19 +557,36 @@ class SchedulerService:
             self._mtime = self.config_path.stat().st_mtime if self.config_path.exists() else 0
             log.error("重新加载配置失败，继续使用旧配置：%s", e)
 
-        due = sorted((t for t in self.pending() if t.fire <= datetime.now()), key=lambda x: x.fire)
+        now = datetime.now()
+        lead = 0.0 if self.dry_run else max(0.0, min(90.0, float(self.settings.get("prepare_seconds", 0) or 0)))
+        due = sorted(
+            (t for t in self.pending() if t.fire - timedelta(seconds=lead) <= now),
+            key=lambda x: x.fire,
+        )
         for t in due:
-            if self._stop.is_set():
+            if self._stop.is_set() or self._config_changed():
                 return
             late = (datetime.now() - t.fire).total_seconds()
             if late > float(self.settings["grace_seconds"]):
                 log.warning("任务「%s」错过计划时间 %s（晚了 %ds），已跳过", t.name, t.slot, late)
             else:
                 failures: List[Tuple[str, str]] = []
+                send_at = t.fire if (lead > 0 and t.fire > datetime.now()) else None
                 try:
-                    ok = run_task(t, self.settings, make_client(self.settings), self.dry_run, stop=self._stop,
-                             failures=failures)
+                    ok = run_task(
+                        t,
+                        self.settings,
+                        make_client(self.settings),
+                        self.dry_run,
+                        stop=self._stop,
+                        failures=failures,
+                        send_at=send_at,
+                        cancel=self._config_changed if send_at is not None else None,
+                    )
                     self._results.append(ok and not failures)
+                except wechat.PreSendCancelled:
+                    log.info("任务「%s」在准点发送前已取消，保留原计划等待后续处理", t.name)
+                    return
                 except Exception as e:
                     self._results.append(False)
                     log.exception("任务「%s」执行出错", t.name)

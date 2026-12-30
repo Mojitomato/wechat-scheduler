@@ -455,6 +455,8 @@ class MainWindow:
             ("target_interval", "联系人间隔(秒)", tk.StringVar(value=rng(s["target_interval"])), "如 2-5 表示随机 2~5 秒"),
             ("grace_seconds", "补发宽限(秒)", tk.StringVar(value=str(s["grace_seconds"])),
              "计划时间已过去多久以内仍补发（含启动定时时），超过则不发送"),
+            ("prepare_seconds", "提前准备(秒)", tk.StringVar(value=str(s["prepare_seconds"])),
+             "提前 N 秒完成切窗和填字，卡准计划时间发送；0 关闭（0~90）"),
             ("retries", "立即重试次数", tk.StringVar(value=str(s["retries"])), "发送失败后马上重试几次"),
             ("retry_minutes", "延后重试时长(分钟)", tk.StringVar(value=str(s["retry_minutes"])),
              "定时发送失败（如微信未登录）后，在这段时间内继续重试；0 关闭"),
@@ -618,10 +620,13 @@ class MainWindow:
                 elif k == "target_interval":
                     parts = [float(x) for x in str(val).replace("~", "-").split("-") if x.strip()]
                     out[k] = parts if len(parts) == 2 else parts[0]
-                elif k in ("grace_seconds", "retries", "idle_wait", "retry_minutes"):
+                elif k in ("grace_seconds", "prepare_seconds", "retries", "idle_wait", "retry_minutes"):
                     out[k] = int(val)
                 else:
                     out[k] = str(val).strip()
+            if not 0 <= out.get("prepare_seconds", 0) <= 90:
+                messagebox.showerror("保存失败", "提前准备秒数应在 0~90 之间")
+                return
         except (ValueError, IndexError):
             messagebox.showerror("保存失败", "数值格式不正确")
             return
@@ -728,7 +733,7 @@ class MainWindow:
             self.txt_log.configure(state="normal")
             for line in lines:
                 tag = "err" if ("[失败]" in line or "失败" in line or "错误" in line) else \
-                    "ok" if ("[成功]" in line or "[校验通过]" in line) else ""
+                    "ok" if ("[成功]" in line or "[校验通过]" in line or "锁屏发送已核对新增记录" in line) else ""
                 self.txt_log.insert("end", line + "\n", tag)
             if int(self.txt_log.index("end-1c").split(".")[0]) > 3000:
                 self.txt_log.delete("1.0", "1000.0")
