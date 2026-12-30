@@ -279,3 +279,39 @@ class ReturnTests(unittest.TestCase):
         self.assertIsNone(self.plan.candidate)
         self.assertFalse(self.run_step(True))
         self.suspend.assert_not_called()
+
+    @patch("return_sleep.kernel.WaitForSingleObject", return_value=0)
+    @patch("return_sleep.last_wake")
+    def test_intermediate_sleep_stale_event_waits_for_current_wake(self, last, wait):
+        self.plan.woke = None
+        armed_at = self.now - timedelta(hours=1, minutes=27)
+        self.alarm.armed_at = armed_at
+        self.alarm.when = self.now - timedelta(seconds=3)
+        # Simulate an earlier manual wake after armed_at, followed by another sleep before this wake.
+        self.plan.seen_at = self.now - timedelta(hours=1, minutes=10)
+        self.clock.return_value += 4200
+        last.side_effect = [
+            (armed_at + timedelta(minutes=10), armed_at + timedelta(minutes=15), ""),
+            (self.now - timedelta(hours=1, minutes=10), self.now - timedelta(seconds=1), rs.owner_path()),
+        ]
+        self.plan.observe(self.alarm)
+        self.assertIsNone(self.plan.woke)
+        self.assertIsNotNone(self.plan.candidate)
+        self.plan.observe(self.alarm)
+        self.assertEqual(self.plan.woke, self.now - timedelta(seconds=1))
+        self.assertIsNone(self.plan.candidate)
+        self.assertTrue(self.run_step(True))
+        self.suspend.assert_not_called()
+
+    @patch("return_sleep.kernel.WaitForSingleObject", return_value=0)
+    @patch("return_sleep.last_wake")
+    def test_late_real_wake_still_cancels_immediately(self, last, wait):
+        self.plan.woke = None
+        self.alarm.armed_at = self.now - timedelta(hours=1)
+        self.alarm.when = self.now - timedelta(seconds=120)
+        self.plan.seen_at = self.now - timedelta(minutes=30)
+        self.clock.return_value += 1800
+        last.return_value = (self.now - timedelta(minutes=30), self.now - timedelta(seconds=1), rs.owner_path())
+        self.plan.observe(self.alarm)
+        self.assertIsNone(self.plan.woke)
+        self.assertIsNone(self.plan.candidate)

@@ -92,6 +92,9 @@ def suspend(allowed):
 class ReturnSleep:
     def __init__(self):
         self.clock = None
+        self.seen_at = None
+        self.before_sleep = None
+        self.resumed_at = None
         self.candidate = None
         self.woke = None
         self.deadline = None
@@ -100,15 +103,21 @@ class ReturnSleep:
         if self.woke or self.candidate:
             log.info("取消自动回睡：%s", reason)
         self.candidate = self.woke = self.deadline = None
+        self.before_sleep = self.resumed_at = None
 
     def observe(self, alarm):
         # Read the old manual-reset timer before WakePlan replaces it.
+        now = datetime.now()
+        prev_seen = self.seen_at
+        self.seen_at = now
         current = sleep_clock()
         resumed = self.clock is not None and current - self.clock > 1
         self.clock = current
         if resumed:
             self.cancel("检测到新的睡眠周期")
             if alarm.when and alarm.handle:
+                self.before_sleep = prev_seen
+                self.resumed_at = now
                 self.candidate = (alarm.when, alarm.armed_at, time.monotonic() + 6)
             else:
                 log.info("跳过回睡：唤醒前没有本程序的定时器")
@@ -126,7 +135,9 @@ class ReturnSleep:
                 except (ET.ParseError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     log.warning("暂时无法读取唤醒记录，将在核对期限内重试：%s", exc)
                     return
-                if slept < armed:
+                if (slept < armed
+                        or (self.before_sleep is not None and woke < self.before_sleep - timedelta(seconds=1))
+                        or (self.resumed_at is not None and woke < self.resumed_at - timedelta(seconds=30))):
                     log.info("读到上一次唤醒记录（%s），等待本次系统事件", woke)
                     return
                 if abs((woke - when).total_seconds()) > 90:
@@ -136,6 +147,7 @@ class ReturnSleep:
                     self.cancel(f"唤醒来源不匹配：{os.path.basename(owner) or '未知'}")
                     return
                 self.candidate = None
+                self.before_sleep = self.resumed_at = None
                 self.woke = woke
                 log.info("已核对本程序定时唤醒 %s，锁屏期间忽略键鼠活动，解锁取消回睡",
                          woke.isoformat(timespec="milliseconds"))
